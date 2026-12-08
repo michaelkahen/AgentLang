@@ -1,15 +1,13 @@
 """Collect fresh Codex responses; this command never executes a response."""
 import argparse
 import json
-from pathlib import Path
 import platform
 import resource
 import subprocess
 import tempfile
 import time
-
-import tiktoken
-
+from importlib import import_module
+from pathlib import Path
 
 TASKS = {
     "late_flights": (
@@ -69,6 +67,7 @@ def collect(model, task, arm, directory, timeout, enc):
         return {"error": "CLI timed out", "wall_s": time.perf_counter() - start}
     elapsed = time.perf_counter() - start
     cpu = cpu_time() - cpu_start
+    # pi-lens-ignore: unchecked-throwing-call-python
     events = [json.loads(line) for line in completed.stdout.splitlines() if line.strip()]
     usage = next((e["usage"] for e in events if e["type"] == "turn.completed"), None)
     items = [e["item"] for e in events if e["type"] == "item.completed"]
@@ -92,6 +91,8 @@ def collect(model, task, arm, directory, timeout, enc):
 
 
 def main():
+    tiktoken = import_module("tiktoken")  # Optional benchmark extra.
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new JSON results file")
     parser.add_argument("--rounds", type=int, default=2)

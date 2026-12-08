@@ -1,29 +1,38 @@
 """Measure both languages with the same four programs requested in one turn."""
+# ruff: noqa: E402 - preserve direct-script invocation as well as python -m.
 import argparse
 import hashlib
-import json
-from pathlib import Path
 import re
 import sys
 import time
+from importlib import import_module
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
-import tiktoken
-from benchmarks.patterns.generation.client import HERE as CARDS, MODEL, invoke
-from benchmarks.patterns.generation.run import ENCODING, PROMPTS, TASKS, VARIANTS, atomic_write, grade, now
+from benchmarks.patterns.generation.client import HERE as CARDS
+from benchmarks.patterns.generation.client import MODEL, invoke
+from benchmarks.patterns.generation.run import (
+    ENCODING,
+    PROMPTS,
+    TASKS,
+    VARIANTS,
+    atomic_write,
+    grade,
+    now,
+)
 
 
-def prompt(arm, pending, feedback):
+def prompt(arm, pending, feedback, *, prompts=PROMPTS, card_in_user=True):
     language = "Python" if arm == "python" else "AgentLang"
-    parts = [f"Write concise standalone {language} programs. Standard library allowed. "
-             "No tools or Markdown. Start each program with its exact @@ name line.",
+    parts = [(f"Write concise standalone {language} programs. Standard library allowed. "
+              "No tools or Markdown. Start each program with its exact @@ name line."),
              (CARDS / "operations.txt").read_text().strip()]
-    if arm == "compact":
+    if arm == "compact" and card_in_user:
         parts.append((CARDS / "syntax.txt").read_text().strip())
     for name in pending:
-        parts.append(f"@@ {name}\n{PROMPTS[name]}")
+        parts.append(f"@@ {name}\n{prompts[name]}")
         if name in feedback:
             problem, previous = feedback[name]
             parts.append(f"Repair: {problem}\nPrevious source:\n{previous}")
@@ -33,11 +42,11 @@ def prompt(arm, pending, feedback):
 def split_response(response, expected):
     headers = list(re.finditer(r"^@@ ([a-z_]+)[ \t]*\r?$", response, re.MULTILINE))
     names = [m[1] for m in headers]
-    if (set(names) != set(expected) or len(names) != len(expected)
+    if (not headers or set(names) != set(expected) or len(names) != len(expected)
             or response[:headers[0].start()].strip()):
         return {}
     stops = [m.start() for m in headers[1:]] + [len(response)]
-    return {m[1]: response[m.end():stop].strip("\r\n") for m, stop in zip(headers, stops)}
+    return {m[1]: response[m.end():stop].strip("\r\n") for m, stop in zip(headers, stops, strict=True)}
 
 
 def run_batch(arm, number, order, out, encoding):
@@ -85,6 +94,8 @@ def digest(text):
 
 
 def main():
+    tiktoken = import_module("tiktoken")  # Optional benchmark extra.
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new directory to hold exact responses and measurements")
     args = parser.parse_args()

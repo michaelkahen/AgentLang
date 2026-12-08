@@ -1,22 +1,22 @@
 """Collect fresh, matched Python and AgentLang attempts and validate each before retrying."""
+# ruff: noqa: E402 - preserve direct-script invocation as well as python -m.
 import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import platform
 import signal
 import subprocess
 import sys
 import tempfile
 import time
-
-import tiktoken
+from contextlib import suppress
+from importlib import import_module
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 from benchmarks.pilot.generation.collect import COMMON
-
 
 HELPERS = (
     "These three helpers are preloaded in both languages. csvrows(path) reads a UTF-8 "
@@ -74,10 +74,8 @@ def monitored(command, stdin, cwd, timeout, *, env=None):
                 break
             if time.perf_counter() >= deadline:
                 timed_out = True
-                try:
+                with suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
                 _, status, usage = os.wait4(process.pid, 0)
                 break
             time.sleep(min(0.015, max(0, deadline - time.perf_counter())))
@@ -127,6 +125,7 @@ def invoke(request, directory, model, timeout):
 def valid_json(stream):
     def reject_constant(_):
         raise ValueError("non-finite JSON")
+    # pi-lens-ignore: unchecked-throwing-call-python
     return json.loads(stream, parse_constant=reject_constant)
 
 
@@ -136,7 +135,7 @@ def same_json(a, b):
     if isinstance(a, dict) and isinstance(b, dict):
         return a.keys() == b.keys() and all(same_json(a[k], b[k]) for k in a)
     if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b))
+        return len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b, strict=True))
     return a == b
 
 
@@ -147,6 +146,7 @@ def grade(source, task, arm, deadline, *, require_pipeline=False):
     compiler = compile_python if arm == "python" else compile_source
     try:
         program = compiler(source, "<candidate>")
+        # pi-lens-ignore: no-compile-call
         compile(program, "<candidate>", "exec")
     except (ValueError, SyntaxError) as error:
         line = getattr(error, "lineno", None)
@@ -227,10 +227,8 @@ def trial(task, spec, arm, repeat, model, directory, enc, *, require_pipeline=Fa
         stage_count = None
         if require_pipeline and arm == "compact" and source:
             from agentlang import count_short_stages
-            try:
+            with suppress(ValueError, SyntaxError):
                 stage_count = count_short_stages(source)
-            except (ValueError, SyntaxError):
-                pass
         row["attempts"].append({
             "short_stage_count": stage_count, "attempt": index + 1, "passed": problem is None, "diagnostic": problem,
             "source_path": answer_path, "uses_shorthand": uses_shorthand, "visible_source_tokens": len(enc.encode(source)),
@@ -246,7 +244,9 @@ def trial(task, spec, arm, repeat, model, directory, enc, *, require_pipeline=Fa
 
 
 def main():
-    from benchmarks.long.workloads.cases import TASKS, PROMPTS
+    from benchmarks.long.workloads.cases import PROMPTS, TASKS
+
+    tiktoken = import_module("tiktoken")  # Optional benchmark extra.
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new directory for local source and results")

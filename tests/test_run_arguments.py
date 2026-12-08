@@ -1,10 +1,10 @@
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 
 class RunArgumentsTests(unittest.TestCase):
@@ -47,3 +47,26 @@ class RunArgumentsTests(unittest.TestCase):
                 env=dict(os.environ, PYTHONPATH=str(root)), capture_output=True, check=True,
             )
             self.assertEqual(json.loads(call.stdout), [str(path), 8])
+
+    def test_compile_dispatch_and_source_protection(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder)
+            source = cwd / 'data.ag'
+            original = 'p [1,2]:u\n'
+            source.write_text(original, encoding='utf-8')
+            cli = [sys.executable, '-m', 'agentlang', 'compile']
+            options = {'cwd': cwd, 'env': dict(os.environ, PYTHONPATH=str(root)), 'capture_output': True}
+            stdout = subprocess.run([*cli, 'data.ag'], **options, check=True).stdout
+            for args in (['data.ag', '-o', 'a.py'], ['--output=b.py', 'data.ag']):
+                subprocess.run([*cli, *args], **options, check=True)
+            self.assertEqual((cwd / 'a.py').read_bytes(), stdout)
+            self.assertEqual((cwd / 'b.py').read_bytes(), stdout)
+            os.link(source, cwd / 'same.py')
+            for target in ('data.ag', 'same.py'):
+                result = subprocess.run([*cli, 'data.ag', '-o', target], **options, check=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(source.read_text(encoding='utf-8'), original)
+            source.write_text('return 1\n', encoding='utf-8')
+            self.assertEqual(subprocess.run([*cli, 'data.ag', '-o', 'a.py'], **options, check=False).returncode, 1)
+            self.assertEqual((cwd / 'a.py').read_bytes(), stdout)

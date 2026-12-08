@@ -1,10 +1,9 @@
 """Run one fresh CLI request and keep measurements without transport identifiers."""
 import json
-from pathlib import Path
 import tempfile
+from pathlib import Path
 
 from benchmarks.long.generation.run import monitored
-
 
 HERE = Path(__file__).resolve().parent
 MODEL = "gpt-6.2-sol"
@@ -15,14 +14,14 @@ LEAN_FLAGS = ["--disable", "shell_tool", "--disable", "view_image", "--disable",
               "--disable", "plugins", "--disable", "apps", "-c", 'web_search="disabled"']
 
 
-def invoke(request, profile, timeout):
+def invoke(request, profile, timeout, *, model=MODEL, instructions_path=None):
     args = ["codex", *COMMON_FLAGS]
     if profile == "lean":
-        instructions = str(HERE / "instructions.txt")
+        instructions = str(instructions_path or HERE / "instructions.txt")
         args.extend([*LEAN_FLAGS, "-c", f"model_instructions_file={json.dumps(instructions)}"])
     elif profile != "standard":
         raise ValueError(f"unknown client profile {profile}")
-    args.extend(["-m", MODEL, "--color", "never", "--json", "-"])
+    args.extend(["-m", model, "--color", "never", "--json", "-"])
     with tempfile.TemporaryDirectory() as cwd:
         data, _, metrics = monitored(args, request.encode(), cwd, timeout)
     events = []

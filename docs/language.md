@@ -18,7 +18,7 @@ The compact and long spellings produce the same operations. A compact stage star
 | `:f EXPR` | `\| flat EXPR` | Yield each element of the iterable returned for each item. |
 | `:n` | `\| count` | Count the items. |
 | `:u` | `\| sum` | Sum the items. An optional expression transforms each item first. |
-| `:a` | `\| mean` | Compute the arithmetic mean, optionally after applying an expression. |
+| `:a` | `\| mean` | Apply `statistics.mean` (not `fmean`), optionally after transforming each item. |
 | `:s` | `\| sort` | Return a stably sorted list. An optional expression supplies the key. |
 | `:c N` | `\| common N` | Return up to N value/count pairs using `Counter.most_common`. |
 | `:h` | `\| first` | Take the next item. Empty input raises `StopIteration`. |
@@ -73,15 +73,55 @@ The example sorts the records by team and then by name, and emits each record's 
 | `k(items, key=None)`, `x(items, key=None)` | `least`, `greatest` | Select the minimum or maximum item using an optional positional key function. Empty input raises `ValueError`. |
 | `t(items, n, key=None)` | `smallest` | Stable selection of the n smallest items. Equivalent output to sorting and taking the first n for ordinary orderable keys. |
 
-Use the short helper names in function calls. The same functions are importable from `agentlang.helpers` in ordinary Python. A short output command requires whitespace after its name. For example, `p x` prints a value and `p(x)` calls an ordinary Python name. Names beginning with `_ag_` are reserved for generated code.
+### Streaming files
+
+- `itercsvrows(path)` is the one-pass counterpart to `csvrows(path)`, with the same CSV quoting, header, blank-row, and ragged-row behavior. `csvrows` still returns a list.
+- `iterjsonl(path)` reads a UTF-8 JSON Lines file, yielding one value per LF-delimited record. It accepts CRLF and a final record without LF. It rejects blank lines, multiple values on one line, malformed JSON, and the `NaN`/`Infinity` extensions. Invalid JSON raises `ValueError` with the record number. `readjson` still parses one whole JSON value; JSON arrays are not streamed by `iterjsonl`.
+
+Both iterators open the file on first iteration and close it when exhausted, closed, or an error occurs. If stopping early, use `contextlib.closing`:
+
+```python
+from contextlib import closing
+from agentlang.helpers import itercsvrows
+
+with closing(itercsvrows("orders.csv")) as rows:
+    first = next(rows, None)
+```
+
+### Python names and ambiguous spellings
+
+These helpers are also importable from `agentlang.helpers` in Python. AgentLang supplies an implicit helper when analysis finds a possible global read without a definite preceding binding. An ordinary assignment or import can shadow it. Local callbacks, comprehension variables, and closure variables do not request helpers. The compiler does not trace calls, `exec`, or changes made through `globals()`. An ambiguous conditional binding or late-bound global may still get a fallback; use explicit imports if name presence itself matters. Names beginning with `_ag_` are reserved for generated code.
+
+Legacy pipeline and output syntax takes precedence at the outer statement level. `result = items | count` counts items, while `result = (items | count)` uses Python's bitwise OR or set union. `p + 1` prints positive `1`, while `(p + 1)` evaluates an ordinary Python expression. `p(x)` is also an ordinary Python call. Run plain Python files with `python file.py` when no AgentLang parsing is wanted; `agentlang run` uses AgentLang regardless of the filename extension.
 
 ## Compilation
 
-The compiler expands record expressions, then checks for possible stage or output-command markers. When a marker is present, the statement parser identifies pipeline boundaries and lowers stages to Python generator expressions, built-ins, or standard-library calls. The `compile` command embeds the helper definitions in a standalone Python file. The `run` command compiles in memory and binds those functions directly, which avoids emitting and reparsing an intermediate file.
+The compiler expands record expressions, then checks for possible stage or output-command markers. When a marker is present, the statement parser lowers pipelines to Python generator expressions, built-ins, or standard-library calls. `run` compiles without pretty-printing, keeping later statements on their original physical lines for tracebacks. This is not a full column map for rewritten expressions. `compile` emits readable, standalone Python with the needed helpers; tracebacks from that file refer to its own line numbers.
 
 ```sh
 python3 -m agentlang compile examples/terse/paid_total.ag
 python3 -m agentlang compile examples/terse/paid_total.ag -o /tmp/paid_total.py
+printf '%s\n' '[{"paid":true,"cents":350}]' | python3 /tmp/paid_total.py
 ```
+
+Keep the emitted file for repeated subprocess launches. Rebuild it when source or dependencies change. It needs Python but not an AgentLang installation, unless the original script explicitly imports AgentLang.
+
+### Reuse in one process
+
+```python
+from agentlang.preparation import PreparationCache, prepare
+
+program = prepare("total = [2, 5]:u", "totals.ag")
+assert program.execute()["total"] == 7
+assert program.execute()["total"] == 7  # new globals, same code
+
+cache = PreparationCache(maxsize=32)
+script = cache.prepare("total = [2, 5]:u", "totals.ag")
+assert cache.prepare("total = [2, 5]:u", "totals.ag") is script
+```
+
+Use `prepare` when you already own the artifact and `PreparationCache` when you repeatedly submit trusted source. The caller-owned LRU uses exact source, filename, compiler and helper identities, and Python's runtime and optimization configuration. It does not read files or cache exceptions. Re-read a file before calling `prepare` on it; use `cache_info()` to inspect reuse or `clear()` to release entries. Nothing is serialized. There is no default CLI cache or worker.
+
+`execute()` returns the script globals, with `__name__ == "__main__"` and `__file__` set. It does not replace `sys.modules["__main__"]`, `sys.argv`, `sys.path`, standard streams, or the working directory. A fresh globals dict is **not a sandbox**. Run only trusted code: imported modules and all other process-wide state and side effects can persist. Use the CLI for normal script path/argument handling and a separate process when isolation is needed.
 
 For a model prompt, the [short reference](agent-reference.txt) collects the compact vocabulary. The measured comparison used a [shared helper card](../benchmarks/patterns/generation/operations.txt) and a [dialect addendum](../benchmarks/patterns/generation/syntax.txt).

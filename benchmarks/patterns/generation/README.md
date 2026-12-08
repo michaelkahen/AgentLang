@@ -50,6 +50,20 @@ python3 benchmarks/long/generation/summarize.py /tmp/agentlang-pattern-run/resul
 
 The [per-attempt records](observations/results.json), [generated sources](observations/sources/) and [independent audit](observations/audit.json) retain the evidence for the published run. The verification command checks schedule completeness, request and source hashes, and local prompt/source token counts before checking output correctness.
 
+## Held-out request factorial
+
+The [factorial harness](factorial.py) crosses three prompt treatments (Python + same helpers, AgentLang with the historical dialect card in the user prompt, and AgentLang with the same card moved to a stable system-prefix file) with individual requests and natural batches of four. The [four shipment reports](factorial_cases.py) and their independent fixture oracles were not part of the archived study. Each round includes every treatment for every task; the seed randomizes treatment, task, and batch order. The benchmark reuses the original singleton and batch prompt builders and grader; it does not add syntax or change the archived prompts. Moving a card to a stable prefix does not guarantee a cache hit.
+
+```sh
+python3 -m benchmarks.patterns.generation.factorial --out /tmp/shipment-factorial-plan
+```
+
+The default is offline: it writes exact initial user prompts, instruction files, hashes, schedule and the worst-case call budget. With two rounds it plans 30 trials and at most 90 requests. **No model was called for this update.** The unit suite exercises repair behavior and accounting with local responses and runs all four fixtures for each report.
+
+For a separately authorized live run, use a disposable macOS host or account with Codex and `sandbox-exec`. The grader denies candidate network access and restricts writes but is not a security boundary against every host-side effect or file read. Do not use a checkout/account with secrets available to generated programs. Use a new output directory and pass `--live --model MODEL --max-requests N` with an explicit budget at least as large as the dry-run manifest's `max_possible_requests`. Optional `--rates-per-million INPUT CACHED OUTPUT` estimates cost using supplied prices, not actual billing. The harness does not warm or flush provider caches.
+
+The live manifest keeps failures in the denominator and records full service input/output and cached/uncached input separately. Missing usage is unknown, not zero. Repairs request only programs that fail the three grading fixtures, and repair time and tokens are separate. The audit never feeds back to the model; both first-attempt and final accepted audit results are recorded. Wall time runs from request start up to completed validation; first-usable times are grading milestones, not time-to-first-token measurements. For batches the CLI returns the complete response before separate programs are graded. Compare whole-request and per-task results; do not claim a token or latency win from the dry run.
+
 ## Feature adoption
 
 [Per-candidate feature observations](observations/features.json) distinguish submitted syntax from operations exercised on actual data. Token scanning excludes string contents and comments. For a candidate stage that could also be a Python slice or dictionary colon, the audit substitutes its long spelling and requires matching compiled syntax trees and a decrease of exactly one recognized short stage. Calls such as `obj.get(...)` continue to be ordinary Python. The lexical helper-name counts are a spelling inventory and may include an identically named local function. The dynamic counters identify the actual implementation.

@@ -1,0 +1,49 @@
+# Workload recipe based on the frozen knn_grid-compact-r1-a1.ag submission.
+from math import sqrt
+
+train, test = [], []
+for i, row in enumerate(c("samples.csv")):
+    fold = row$fold
+    sample = (fold, int(row$x), int(row$y), row$label, i)
+    (test if fold == "test" else train).append(sample)
+
+
+def nearest(sample, pool, k, metric):
+    _, a, b, _, _ = sample
+    def distances():
+        for _, x, y, label, i in pool:
+            dx, dy = x - a, y - b
+            d = sqrt(dx * dx + dy * dy) if metric == "euclidean" else abs(dx) + abs(dy)
+            yield d, i, label  # Input index breaks equal-distance ties.
+    return t(distances(), k)
+
+
+def vote(selected, weights):
+    zeros = weights == "distance" and selected[0][0] == 0
+    scores = {}
+    for d, _, label in selected:
+        if zeros and d != 0:
+            break
+        weight = 1 if zeros or weights == "uniform" else 1 / d
+        scores[label] = scores.get(label, 0) + weight
+    return min(scores, key=lambda label: (-scores[label], label))
+
+
+pools = {fold: [s for s in train if s[0] != fold] for fold in ("0", "1", "2")}
+configs = [(k, metric, weights) for k in (1, 3, 5) for metric in ("euclidean", "manhattan")
+           for weights in ("uniform", "distance")]
+scores = dict.fromkeys(configs, 0)
+for sample in train:
+    for metric in ("euclidean", "manhattan"):
+        selected = nearest(sample, pools[sample[0]], 5, metric)
+        for k in (1, 3, 5):
+            prefix = selected[:k]
+            for weights in ("uniform", "distance"):
+                scores[k, metric, weights] += vote(prefix, weights) == sample[3]
+grid = [d{k,metric,weights,correct=scores[k, metric, weights]} for k, metric, weights in configs]
+
+best = max(range(len(grid)), key=lambda i: grid[i]["correct"])
+config = grid[best]
+predictions = [vote(nearest(s, train, config$k, config$metric), config$weights) for s in test]
+test_correct = sum(p == s[3] for p, s in zip(predictions, test))
+wj(d{grid,best,predictions,test_correct})

@@ -3,23 +3,25 @@
 import argparse
 import ast
 import json
-from pathlib import Path
 import platform
 import random
 import re
 import statistics
 import tempfile
 import time
+from pathlib import Path
 from unittest.mock import patch
 
-from agentlang import compiler
 from benchmarks.optimization.baseline import REVISION, load_compiler, scripts
-from benchmarks.scripting.simulation_archive import sources as archive_sources, tooling_sources
+from benchmarks.scripting.simulation_archive import sources as archive_sources
+from benchmarks.scripting.simulation_archive import tooling_sources
 
 ROOT = Path(__file__).resolve().parents[2]
+# This historical experiment compares two AST-based helper resolvers.
+AST_RELEASE = "89b08083676c37b3d6a3dac818de3fa8e107ae33"
 
 
-def helper_free_probe(programs, old, rounds, rng):
+def helper_free_probe(programs, old, compiler, rounds, rng):
     """Try bypassing AST binding discovery entirely for plainly helper-free text."""
     markers = re.compile(r"\b(?:_ag_\w*|" + "|".join(compiler.SHARED_HELPERS) + r")\b", re.ASCII)
     times = {"ordinary": 0, "guard": 0}
@@ -43,6 +45,7 @@ def helper_free_probe(programs, old, rounds, rng):
             for method in order:
                 start = time.process_time_ns()
                 if method == "guard" and output.isascii() and not markers.search(output):
+                    # pi-lens-ignore: no-compile-call
                     code = compile(output, path, "exec")
                 else:
                     tree = ast.parse(output, path)
@@ -59,7 +62,7 @@ def helper_free_probe(programs, old, rounds, rng):
     }}
 
 
-def pruned_stdlib_walk(tree):
+def pruned_stdlib_walk(tree, nested_scopes):
     """Keep the two work lists but leave child discovery to the standard library."""
     names, direct, nested = set(), set(), []
     for top_level, pending in ((True, [tree]), (False, nested)):
@@ -72,7 +75,7 @@ def pruned_stdlib_walk(tree):
                 continue
             if top_level and isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 direct.add(node.func.id)
-            children = nested if top_level and isinstance(node, compiler._NESTED_SCOPES) else pending
+            children = nested if top_level and isinstance(node, nested_scopes) else pending
             children.extend(ast.iter_child_nodes(node))
     return names, direct
 
@@ -80,21 +83,24 @@ def pruned_stdlib_walk(tree):
 def run(rounds):
     rng = random.Random(31091)
     with tempfile.TemporaryDirectory() as tmp:
-        old = load_compiler(Path(tmp))
+        old = load_compiler(Path(tmp) / "before")
+        compiler = load_compiler(Path(tmp) / "ast-release", AST_RELEASE)
         previous_bindings = old._bindings
         current_walk = compiler._binding_names
         rows = []
+        arms = ("old", "stdlib", "fields")
         for filename, source in scripts():
             output, _ = old._translate(source, filename)
             tree = ast.parse(output)
             expected = previous_bindings(tree, output, filename, True)
-            samples = {key: [] for key in ("old", "stdlib", "fields")}
+            samples = {key: [] for key in arms}
             for i in range(rounds + 2):
                 order = list(samples)
                 rng.shuffle(order)
                 for name in order:
                     resolver = previous_bindings if name == "old" else compiler._bindings
-                    walker = pruned_stdlib_walk if name == "stdlib" else current_walk
+                    def walker(tree, arm=name):
+                        return pruned_stdlib_walk(tree, compiler._NESTED_SCOPES) if arm == "stdlib" else current_walk(tree)
                     with patch.object(compiler, "_binding_names", walker), patch.object(old, "_bindings", resolver):
                         if i == 0 and resolver(tree, output, filename, True) != expected:
                             raise AssertionError((filename, name))
@@ -107,10 +113,10 @@ def run(rounds):
             rows.append({"source": filename, "median_cpu_us": {
                 key: round(statistics.median(values) / 1000, 3) for key, values in samples.items()
             }})
-        guard = {k: helper_free_probe(corpus(ROOT), old, rounds, rng)
+        guard = {k: helper_free_probe(corpus(ROOT), old, compiler, rounds, rng)
                  for k, corpus in (("archive", archive_sources), ("tooling", tooling_sources))}
-    sums = {key: round(sum(row["median_cpu_us"][key] for row in rows), 3) for key in samples}
-    return {"baseline": REVISION, "python": platform.python_version(), "platform": platform.platform(),
+    sums = {key: round(sum(row["median_cpu_us"][key] for row in rows), 3) for key in arms}
+    return {"baseline": REVISION, "comparison": AST_RELEASE, "python": platform.python_version(), "platform": platform.platform(),
             "seed": 31091, "measured_rounds": rounds, "warmups": 2,
             "sum_of_source_cpu_medians_us": sums, "sources": rows, "helper_free_probe": guard}
 

@@ -1,0 +1,39 @@
+# Workload recipe based on the frozen movie_credits-compact-r1-a1.ag submission.
+from functools import lru_cache
+
+
+def entries(cell):
+    items = v(cell) if cell else None
+    return (item for item in (items if isinstance(items, list) else []) if isinstance(item, dict))
+
+
+@lru_cache(maxsize=1024)
+def is_scifi(cell):
+    return any(g.get('name') in ('Science Fiction', 'Sci-Fi') for g in entries(cell))
+
+
+@lru_cache(maxsize=1024)
+def crew_ids(cell):
+    # Preserve order and repetitions; only cache immutable derived values.
+    return tuple(pid for member in entries(cell) if type(pid := member.get('id')) is int and pid > 0)
+
+
+films = {row$id for row in c('movies.csv') if row$id and is_scifi(row$genres)}
+credited = set()
+counts = {}
+seen = {}
+for row in c('credits.csv'):
+    mid = row$id
+    if mid not in films:
+        continue
+    for pid in crew_ids(row$crew):
+        credited.add(mid)
+        counts[pid] = counts.get(pid, 0) + 1
+        seen.setdefault(pid, set()).add(mid)
+
+leaders = [
+    {'id': pid, 'credits': counts[pid], 'movies': len(seen[pid])}
+    for pid in t(counts, 5, lambda pid: (-counts[pid], -len(seen[pid]), pid))
+]
+wj({'films': len(films), 'credited_films': len(credited),
+    'appearances': sum(counts.values()), 'leaders': leaders})

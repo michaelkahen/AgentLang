@@ -1,15 +1,17 @@
 """Run the fixed paired trial schedule, grading each source before any repair."""
+# ruff: noqa: E402 - preserve direct-script invocation as well as python -m.
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import platform
 import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
+from importlib import import_module
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
@@ -18,7 +20,6 @@ from agentlang import compile_python, compile_source, count_short_stages
 from benchmarks.long.generation.run import ENCODING, LIMITS, VARIANTS, monitored
 from benchmarks.patterns.evaluation.cases import PROMPTS, TASKS, matches, prepare
 from benchmarks.patterns.generation.client import HERE, MODEL, invoke
-import tiktoken
 
 
 def now():
@@ -29,13 +30,13 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def prompt(task, arm, previous=None, diagnostic=None):
+def prompt(task, arm, previous=None, diagnostic=None, *, prompts=PROMPTS, card_in_user=True):
     language = "Python" if arm == "python" else "AgentLang"
     components = [f"Write concise {language}. Source only; no tools. Standard library allowed.",
                   (HERE / "operations.txt").read_text(encoding="utf-8").strip()]
-    if arm == "compact":
+    if arm == "compact" and card_in_user:
         components.append((HERE / "syntax.txt").read_text(encoding="utf-8").strip())
-    components.append(PROMPTS[task])
+    components.append(prompts[task])
     if diagnostic:
         components.extend([f"Repair the previous program: {diagnostic}", previous or "(no program returned)"])
     return "\n\n".join(components)
@@ -51,10 +52,10 @@ def schedule():
     return cases
 
 
-def check_fixture(program, task, variant, deadline):
+def check_fixture(program, task, variant, deadline, fixture_builder=prepare):
     with tempfile.TemporaryDirectory() as directory:
         fixture = Path(directory)
-        case = prepare(task, variant, fixture)
+        case = fixture_builder(task, variant, fixture)
         (fixture / "candidate.py").write_text(program, encoding="utf-8")
         timeout = min(LIMITS["grading_seconds"], deadline - time.perf_counter())
         if timeout <= 0:
@@ -75,18 +76,19 @@ def check_fixture(program, task, variant, deadline):
     return "pass" if matches(out, case["expected"]) else "incorrect JSON output"
 
 
-def grade(source, task, arm, variants, deadline):
+def grade(source, task, arm, variants, deadline, *, fixture_builder=prepare):
     compiler = compile_python if arm == "python" else compile_source
     checks = {}
     try:
         program = compiler(source, "<candidate>")
+        # pi-lens-ignore: no-compile-call
         compile(program, "<candidate>", "exec")
     except (SyntaxError, ValueError) as exc:
         line = getattr(exc, "lineno", None)
         location = f" on line {line}" if line else ""
         return "The program did not compile" + location + ".", checks
     for variant in variants:
-        verdict = check_fixture(program, task, variant, deadline)
+        verdict = check_fixture(program, task, variant, deadline, fixture_builder)
         checks[variant] = verdict
         if verdict != "pass":
             return f"Fixture {variant} failed ({verdict}).", checks
@@ -122,8 +124,10 @@ def save_source(out, entry, index, source, seen):
 def run_trial(entry, profile, out, enc, seen):
     start = time.perf_counter()
     deadline = start + LIMITS["trial_seconds"]
-    row = dict(entry, started_utc=now(), passed=False, attempts=[])
+    attempts: list[dict] = []
+    row: dict = {**entry, "started_utc": now(), "passed": False, "attempts": attempts}
     previous = feedback = None
+    elapsed_through_grade = 0.0
     for index in range(1, LIMITS["attempts"] + 1):
         remaining = deadline - time.perf_counter()
         if remaining <= 0:
@@ -138,7 +142,7 @@ def run_trial(entry, profile, out, enc, seen):
         grade_s = time.perf_counter() - begin_grade
         path = save_source(out, entry, index, source, seen)
         used, stages = syntax_use(source) if source and entry["arm"] == "compact" else (False, None)
-        row["attempts"].append({
+        attempts.append({
             "attempt": index, "passed": problem is None, "diagnostic": problem, "fixtures": verdicts,
             "source_path": path, "source_sha256": digest(source) if source else None,
             "request_sha256": digest(request), "prompt_tokens": len(enc.encode(request)),
@@ -160,6 +164,8 @@ def atomic_write(path, value):
 
 
 def main():
+    tiktoken = import_module("tiktoken")  # Optional benchmark extra.
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path, help="new local output directory")
     args = parser.parse_args()
@@ -169,6 +175,7 @@ def main():
     out.mkdir(parents=True)
     (out / "sources").mkdir()
     enc = tiktoken.get_encoding(ENCODING)
+    # pi-lens-ignore: unchecked-throwing-call-python
     calibration = json.loads((HERE / "calibration.json").read_text())
     profile = calibration["selected_profile"]
     plan = schedule()
@@ -177,7 +184,7 @@ def main():
         "cli": subprocess.check_output(["codex", "--version"], text=True).strip(),
         "platform": platform.platform(), "python": platform.python_version(), "encoding": ENCODING,
         "tiktoken": tiktoken.__version__, "started_utc": now(), "rounds": 4,
-        "rounds_by_task": {t: 4 for t in TASKS}, "limits": LIMITS, "variants": VARIANTS,
+        "rounds_by_task": dict.fromkeys(TASKS, 4), "limits": LIMITS, "variants": VARIANTS,
         "schedule": plan, "prompt_task_sha256": {t: digest(PROMPTS[t]) for t in TASKS},
         "first_request_sha256": {arm: {t: digest(prompt(t, arm)) for t in TASKS} for arm in ("python", "compact")},
         "trials": [],

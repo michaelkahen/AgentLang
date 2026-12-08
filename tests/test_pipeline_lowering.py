@@ -1,4 +1,7 @@
 import unittest
+from decimal import Decimal
+from fractions import Fraction
+from statistics import StatisticsError
 
 from agentlang import compile_source
 from agentlang.compiler import prepare_run
@@ -8,10 +11,10 @@ class PipelineLoweringTests(unittest.TestCase):
     def functions(self, expression):
         source = f"def run(rows):\n    return rows{expression}\n"
         namespace = {}
-        exec(compile_source(source), namespace)
+        exec(compile_source(source), namespace)  # noqa: S102
         yield namespace["run"]
         code, namespace = prepare_run(source, "example.ag")
-        exec(code, namespace)
+        exec(code, namespace)  # noqa: S102
         yield namespace["run"]
 
     def test_literal_keys_preserve_accesses_and_tie_order(self):
@@ -84,3 +87,32 @@ class PipelineLoweringTests(unittest.TestCase):
             for run in self.functions(suffix):
                 with self.assertRaisesRegex(RuntimeError, "generator raised StopIteration"):
                     run([Exhausted()])
+
+    def test_generators_keep_separate_closure_cells_and_lookup_errors(self):
+        for run in self.functions(":w _ == 1:m (lambda: _):l"):
+            self.assertEqual([f() for f in run([1, 2])], [1])
+
+        class Exhausted:
+            def __getitem__(self, key):
+                raise StopIteration("from lookup")
+
+        for suffix in (":m _$score:l", ":u _$score"):
+            for run in self.functions(suffix):
+                with self.assertRaisesRegex(RuntimeError, "generator raised StopIteration"):
+                    run([Exhausted(), {"score": 5}])
+
+    def test_mean_preserves_exact_types_and_large_values(self):
+        for run in self.functions(":a"):
+            for values, expected in (([1, 3], 2), ([1e308, 1e308], 1e308),
+                                     ([10**400] * 2, 10**400), ([Decimal("1.2")], Decimal("1.2")),
+                                     ([Fraction(1, 3), Fraction(2, 3)], Fraction(1, 2))):
+                actual = run(values)
+                self.assertIs(type(actual), type(expected))
+                self.assertEqual(actual, expected)
+            with self.assertRaises(StatisticsError):
+                run([])
+
+    def test_negated_sort_key_is_not_generic_descending(self):
+        for run in self.functions(":s -_$score"):
+            with self.assertRaises(TypeError):
+                run([{"score": "text"}])

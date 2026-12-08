@@ -35,9 +35,15 @@ An ordinary Python statement can host a pipeline. The compiler binds `_` to the 
 
 The compile command embeds the helper functions it needs in the output. The run command binds those functions in memory. Plain Python can also import these functions directly from `agentlang.helpers`. The benchmark preloads the same functions for both languages. [Language reference](docs/language.md) · [Short reference for agent prompts](docs/agent-reference.txt)
 
-## Faster startup and shorter scripts
+## Reuse and streaming
 
-Existing scripts pick up the speed improvements when run with the updated CLI. The common `run file.ag` path skips argument-parser setup, the compiler reuses its first scan of record expressions, and pipelines that rank records by a literal field use Python's `operator.itemgetter`.
+Compile once for repeated subprocess launches, or use [`prepare` and `PreparationCache`](docs/language.md#reuse-in-one-process) to reuse trusted code in the same interpreter with fresh script globals. For one-pass file processing, [`itercsvrows` and `iterjsonl`](docs/language.md#streaming-files) avoid building a full list. The ordinary `run` and `compile` forms use fast dispatch; `run` also preserves line numbers after multiline pipelines.
+
+[Benchmarks and verification](benchmarks/optimization/approved.md) · [Held-out inference dry run](benchmarks/patterns/generation/README.md#held-out-request-factorial)
+
+## Earlier startup and spelling results
+
+In the second optimization study, the common `run file.ag` path skipped argument-parser setup, the compiler reused its first scan of record expressions, and pipelines ranking records by a literal field used Python's `operator.itemgetter`.
 
 Across 512 measured launches of 16 existing scripts, the updated CLI cut median paired wall time by **11.7% on audit inputs** and **6.0% on larger inputs**. For programs using the previous release's record shorthand, in-memory preparation used **26.8% less CPU** on the archived script cohort and **28.9% less** on repository tools.
 
@@ -81,7 +87,7 @@ The earlier [long-script study](benchmarks/long/README.md) found 7.6% fewer sour
 | Path | What to look at |
 | --- | --- |
 | [Compiler](agentlang/compiler.py) | Stage recognition, Python translation and helper injection |
-| [Benchmark reports](benchmarks/README.md) | Guide to all five studies, their measurements and reproduction instructions |
+| [Benchmark reports](benchmarks/README.md) | Studies, measurements and reproduction instructions |
 | [Runnable short example](examples/terse/paid_total.ag) | A complete stdin-to-stdout script |
 
 The compiler runs from a checkout with no third-party dependencies. The following commands install the `agentlang` command and optional tokenizer, then run the tests.
@@ -92,4 +98,6 @@ python3 -m venv .venv
 python -m pip install -e '.[bench]'
 python -m unittest discover -s tests
 python -m unittest benchmarks.long.workloads.test_cases benchmarks.patterns.evaluation.test_cases
+python -m benchmarks.optimization.frontend --check-only
+python -m benchmarks.optimization.pipelines --checks-only
 ```

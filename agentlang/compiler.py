@@ -1,14 +1,14 @@
 """Compile a small Python dialect with collection pipelines to standalone Python."""
 
-import ast
 import builtins
 import io
 import keyword
 import re
 import tokenize
 from functools import lru_cache
-from .helpers import SHARED_HELPERS
 
+from ._binding import code_names, needed_helpers
+from .helpers import HELPER_DEPENDENCIES, HELPER_INITIALIZERS, SHARED_HELPERS
 
 _FULL_HELPERS = {fn.__name__ for fn in SHARED_HELPERS.values()}
 _SHORT_HELPERS = {name: fn.__name__ for name, fn in SHARED_HELPERS.items() if name != fn.__name__}
@@ -40,23 +40,26 @@ _ATOM_END_TYPES = {tokenize.NAME, tokenize.NUMBER, tokenize.STRING}
 for _kind in ("FSTRING_END", "TSTRING_END"):
     if hasattr(tokenize, _kind):
         _ATOM_END_TYPES.add(getattr(tokenize, _kind))
-_NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
-                  ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-if hasattr(ast, "TypeAlias"):
-    _NESTED_SCOPES += (ast.TypeAlias,)
 
 
 @lru_cache(maxsize=1)
 def _helper_definitions():
-    # Embed the same functions that a native Python caller can import.
-    from pathlib import Path
+    # Helpers are undecorated top-level functions. Use their loaded code's line
+    # index, and end at the next top-level declaration, without parsing again.
+    from os.path import dirname, join
 
-    source = Path(__file__).with_name("helpers.py").read_text(encoding="utf-8")
-    lines = source.splitlines(keepends=True)
-    return {
-        node.name: "".join(lines[node.lineno - 1:node.end_lineno])
-        for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)
-    }
+    functions = {*SHARED_HELPERS.values(), *(fn for deps in HELPER_DEPENDENCIES.values() for fn in deps)}
+    # pi-lens-ignore: unchecked-throwing-call
+    with open(join(dirname(__file__), "helpers.py"), encoding="utf-8") as stream:
+        lines = stream.readlines()
+    definitions = {}
+    for fn in sorted(functions, key=lambda fn: fn.__code__.co_firstlineno):
+        start = fn.__code__.co_firstlineno - 1
+        end = start + 1
+        while end < len(lines) and (lines[end][0].isspace() or lines[end].startswith('#')):
+            end += 1
+        definitions[fn.__name__] = "".join(lines[start:end]).rstrip() + "\n"
+    return definitions
 
 
 def _ranking_key(arg):
@@ -106,6 +109,8 @@ def _stage(source, name, arg, previous=None):
     if name == "top":
         if not arg:
             raise ValueError("top needs a count and optional key expression")
+        import ast
+
         spec = ast.parse(arg, mode="eval").body
         if isinstance(spec, ast.Tuple):
             if len(spec.elts) != 2:
@@ -138,7 +143,7 @@ def _command(statement):
     return _COMMANDS[first.string]
 
 
-def _rewrite(statement, offsets, source, filename):
+def _rewrite(statement, offsets, source, filename, *, readable=True):
     """Rewrite a statement when a pipeline or output command is at the outer level."""
     first = statement[0]
     # Compound headers (including type annotations) use ordinary Python.
@@ -178,9 +183,8 @@ def _rewrite(statement, offsets, source, filename):
         if token.type != tokenize.OP:
             continue
         stage = top[i + 1].string
-        if token.string == "|" and stage in _STAGES:
-            separators.append(i)
-        elif token.string == ":" and colon_allowed and not in_lambda and (stage in _SHORT_STAGES or stage in _STAGES):
+        if ((token.string == "|" and stage in _STAGES)
+                or (token.string == ":" and colon_allowed and not in_lambda and stage in _STAGE_NAMES)):
             separators.append(i)
     first_pipe = separators[0] if separators else None
     if first_pipe is None and command is None:
@@ -230,9 +234,15 @@ def _rewrite(statement, offsets, source, filename):
     if command:
         fn = "_ag_builtins.print" if command == "emit" else "writejson"
         expr = f"{fn}({expr})"
-    if pipes:
-        # Drop redundant parentheses from the lowering so the emitted Python is readable.
+    if pipes and readable:
+        # Drop redundant parentheses only in emitted Python.
+        import ast
+
         expr = ast.unparse(ast.parse(expr, filename, mode="eval").body)
+    missing_lines = source.count("\n", start, end) - prefix.count("\n") - expr.count("\n")
+    if missing_lines > 0:
+        # Keep the next statement (or semicolon) on its original physical line.
+        expr = "(" + expr + "\n" * missing_lines + ")"
     return start, end, prefix + expr, short_count
 
 
@@ -274,7 +284,7 @@ def _word_literal(stream, tokens, i, last_key, source, offset, bad):
                    and (head is None or head.type == tokenize.NEWLINE or head.string == ";"))
         stage = head and head.string in (":", "|") and prev.string in _STAGE_NAMES
         if prev.end == marker.start or not (command or stage):
-            bad("use a word literal as a separate expression", marker)
+            raise bad("use a word literal as a separate expression", marker)
     close = "]" if opening.string == "[" else ")"
     edits = [(offset(marker.start), offset(marker.end), "")]
     next(stream)  # the opening delimiter
@@ -293,10 +303,10 @@ def _word_literal(stream, tokens, i, last_key, source, offset, bad):
         left, right = offset(start.start), offset(token.end)
         word = source[left:right]
         if not word.isidentifier():
-            bad("word literals take whitespace-separated identifier keys", start)
+            raise bad("word literals take whitespace-separated identifier keys", start)
         edits.append((left, right, repr(word) + ","))
         start = None
-    bad(f"expected '{close}' to close word literal", opening)
+    raise bad(f"expected '{close}' to close word literal", opening)
 
 
 def _scan_fields(source, filename):
@@ -310,7 +320,7 @@ def _scan_fields(source, filename):
         return offsets[pos[0] - 1] + pos[1]
 
     def bad(message, token):
-        raise SyntaxError(message, (filename, token.start[0], token.start[1] + 1, token.line))
+        return SyntaxError(message, (filename, token.start[0], token.start[1] + 1, token.line))
 
     tokens = [t for t in tokenize.generate_tokens(io.StringIO(source).readline) if t.type not in _TRIVIA]
     changes = []
@@ -344,9 +354,9 @@ def _scan_fields(source, filename):
                 elif following.string in {",", "}"}:
                     changes.append((offset(token.start), offset(token.end), f"{name!r}: {name}"))
                 else:
-                    bad("expected '=', ',' or '}' after record field", following)
+                    raise bad("expected '=', ',' or '}' after record field", following)
             elif name != "}":
-                bad("expected a variable name or name=expression in record literal", token)
+                raise bad("expected a variable name or name=expression in record literal", token)
 
         if token.type in (tokenize.OP, tokenize.ERRORTOKEN) and name in {"$", "?"}:
             previous = tokens[i - 1] if i else None
@@ -355,9 +365,9 @@ def _scan_fields(source, filename):
                 continue
             if (previous is None or previous.end != token.start or token.end != following.start
                     or following.type != tokenize.NAME):
-                bad(f"use value{name}field for a literal string key", token)
+                raise bad(f"use value{name}field for a literal string key", token)
             if not _field_receiver(previous, last_key):
-                bad(f"a field lookup needs a value before '{name}'", token)
+                raise bad(f"a field lookup needs a value before '{name}'", token)
             last_key = following
             key = repr(following.string)
             replacement = f"[{key}]" if name == "$" else f".get({key})"
@@ -388,7 +398,7 @@ def _scan_fields(source, filename):
                 if name == "lambda":
                     lambda_params += 1
                 elif name == "for":
-                    bad("enclose a comprehension or generator used as a record value", token)
+                    raise bad("enclose a comprehension or generator used as a record value", token)
             elif token.type == tokenize.OP and name == ":" and lambda_params:
                 lambda_params -= 1
             elif token.type == tokenize.OP and name == "," and not lambda_params:
@@ -402,7 +412,7 @@ def _scan_fields(source, filename):
     return "".join(pieces), has_statement_marker
 
 
-def _translate(source, filename, *, force_scan=False):
+def _translate(source, filename, *, force_scan=False, readable=True):
     try:
         source, token_hint = _scan_fields(source, filename)
     except tokenize.TokenError as exc:
@@ -419,7 +429,7 @@ def _translate(source, filename, *, force_scan=False):
         for token in tokenize.generate_tokens(io.StringIO(source).readline):
             if token.type in {tokenize.NEWLINE, tokenize.ENDMARKER} or (token.type == tokenize.OP and token.string == ";"):
                 if statement:
-                    edit = _rewrite(statement, offsets, source, filename)
+                    edit = _rewrite(statement, offsets, source, filename, readable=readable)
                     if edit:
                         edits.append(edit)
                     statement.clear()
@@ -446,18 +456,21 @@ def compile_python(source, filename="<python>"):
 
 
 def _with_helpers(output, filename, stages):
-    tree = ast.parse(output, filename)
-    names, aliases, shared = _bindings(tree, output, filename, stages)
+    # pi-lens-ignore: no-compile-call
+    code = compile(output, filename, "exec", dont_inherit=True)
+    names, aliases, shared = _bindings(code, output, filename, stages)
     helpers = []
     if shared or (stages and "_ag_builtins" in names):
         helpers.append("import builtins as _ag_builtins\n")
     if stages:
-        helpers.extend(code for name, code in _STAGE_IMPORTS.items() if name in names)
-    if shared:
-        helpers.extend(code for name, code in _helper_definitions().items() if name in shared)
-        helpers.extend(f"{name} = {target}\n" for name, target in aliases.items())
-    prelude = "\n".join(helpers)
-    if prelude:
+        helpers.extend(text for name, text in _STAGE_IMPORTS.items() if name in names)
+    if helpers:
+        import ast
+
+        tree = ast.parse(output, filename)
+        if shared:
+            helpers.extend(_embedded_helpers(tree, shared, aliases))
+        prelude = "\n".join(helpers)
         # Keep a module docstring and future imports ahead of injected definitions.
         index = 1 if ast.get_docstring(tree, clean=False) is not None else 0
         while index < len(tree.body) and isinstance(tree.body[index], ast.ImportFrom) and tree.body[index].module == "__future__":
@@ -477,52 +490,44 @@ def _with_helpers(output, filename, stages):
     return output
 
 
-def _binding_names(tree):
-    """Collect identifiers and module-level calls without allocating a tuple for each AST node."""
-    names, direct = set(), set()
-    # Calls in a nested scope can be callbacks or comprehension targets. Only a
-    # call in module scope may bypass lexical resolution of its function name.
-    nested = []
-    for module_scope, pending in ((True, [tree]), (False, nested)):
-        while pending:
-            node = pending.pop()
-            # AST list fields may also contain strings or None.
-            if not isinstance(node, ast.AST):
-                continue
-            if isinstance(node, ast.Name):
-                names.add(node.id)
-                continue
-            if not node._fields or isinstance(node, ast.Constant):
-                continue
-            if module_scope and isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                direct.add(node.func.id)
-            children = nested if module_scope and isinstance(node, _NESTED_SCOPES) else pending
-            for field in node._fields:
-                value = getattr(node, field, None)
-                if isinstance(value, ast.AST):
-                    children.append(value)
-                elif isinstance(value, list):
-                    children.extend(value)
-    return names, direct
+def _embedded_helpers(tree, shared, aliases):
+    import ast
+
+    # Module-level global declarations must not follow a syntactic assignment.
+    # Write conflicting names through the module dict, like prepare_run does.
+    declared = set()
+    pending = list(tree.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Global):
+            declared.update(node.names)
+        elif isinstance(node, (ast.stmt, ast.ExceptHandler, ast.match_case)) and not isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            pending.extend(ast.iter_child_nodes(node))
+
+    dependencies = {fn.__name__ for name in shared for fn in HELPER_DEPENDENCIES.get(name, ())}
+    initializers = {value for name, value in HELPER_INITIALIZERS.items() if name in shared}
+    for name in sorted(initializers):
+        yield f"{name} = None\n"
+    for name, text in _helper_definitions().items():
+        if name not in shared | dependencies:
+            continue
+        if name in declared:
+            private = "_ag_helper_" + name
+            yield text.replace(f"def {name}(", f"def {private}(", 1)
+            yield f"{private}.__name__ = {name!r}\n{private}.__qualname__ = {name!r}\n"
+            yield f"_ag_builtins.globals()[{name!r}] = {private}\n"
+        else:
+            yield text
+    for name, target in aliases.items():
+        lhs = f"_ag_builtins.globals()[{name!r}]" if name in declared else name
+        rhs = f"_ag_builtins.globals()[{target!r}]" if target in declared else target
+        yield f"{lhs} = {rhs}\n"
 
 
-def _bindings(tree, source, filename, stages):
-    names, direct = _binding_names(tree)
-    candidates = SHARED_HELPERS.keys() & names
-    needed = candidates & direct
-    possible = candidates - needed
-    if possible:
-        import symtable
-        scopes = [symtable.symtable(source, filename, "exec")]
-        while scopes and possible:
-            scope = scopes.pop()
-            for name in possible.intersection(scope.get_identifiers()):
-                symbol = scope.lookup(name)
-                if (symbol.is_global() and symbol.is_referenced()
-                        and (not symbol.is_assigned() or symbol.is_declared_global())):
-                    needed.add(name)
-                    possible.remove(name)
-            scopes.extend(scope.get_children())
+def _bindings(code, source, filename, stages):
+    names = code_names(code)
+    needed = needed_helpers(code, source, filename, SHARED_HELPERS.keys() & names)
     aliases = {name: _SHORT_HELPERS[name] for name in sorted(needed & _SHORT_HELPERS.keys())}
     if stages and "_ag_smallest" in names:
         aliases["_ag_smallest"] = "smallest"
@@ -531,10 +536,11 @@ def _bindings(tree, source, filename, stages):
 
 def prepare_run(source, filename):
     """Compile once in memory and bind the same helpers used in standalone output."""
-    output, _ = _translate(source, filename)
-    tree = ast.parse(output, filename)
-    names, aliases, shared = _bindings(tree, output, filename, stages=True)
-    namespace = {name: SHARED_HELPERS[name] for name in shared}
+    output, _ = _translate(source, filename, readable=False)
+    # pi-lens-ignore: no-compile-call
+    code = compile(output, filename, "exec", dont_inherit=True)
+    names, aliases, shared = _bindings(code, output, filename, stages=True)
+    namespace: dict = {name: SHARED_HELPERS[name] for name in shared}
     namespace.update((name, SHARED_HELPERS[target]) for name, target in aliases.items())
     if shared or "_ag_builtins" in names:
         namespace["_ag_builtins"] = builtins
@@ -547,4 +553,4 @@ def prepare_run(source, filename):
     if "_ag_itemgetter" in names:
         from operator import itemgetter
         namespace["_ag_itemgetter"] = itemgetter
-    return compile(tree, filename, "exec"), namespace
+    return code, namespace

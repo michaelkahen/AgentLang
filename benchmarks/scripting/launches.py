@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import platform
 import random
 import signal
@@ -12,6 +11,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 from benchmarks.long.runtime.run import measure, timed_out
 from benchmarks.patterns.evaluation.cases import TASKS, prepare
@@ -26,7 +26,14 @@ def stage_package(directory, revision=None):
     package = directory / "agentlang"
     package.mkdir(parents=True)
     hashes = {}
-    for name in ("__init__.py", "__main__.py", "compiler.py", "helpers.py"):
+    if revision:
+        names = subprocess.check_output(["git", "ls-tree", "--name-only", f"{revision}:agentlang"],
+                                        cwd=ROOT, text=True).splitlines()
+    else:
+        names = sorted(path.name for path in (ROOT / "agentlang").glob("*.py"))
+    for name in names:
+        if not name.endswith(".py"):
+            continue
         path = Path("agentlang") / name
         data = (subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=ROOT)
                 if revision else (ROOT / path).read_bytes())
@@ -56,9 +63,9 @@ def run(rounds, before=BASE, after=None):
             stdin.write_bytes(fixture["stdin"])
             cmd = [sys.executable, "-m", "agentlang", "run", str(source)]
             samples = {k: [] for k in packages}
+            order = list(packages)
             for i in range(rounds + 1):
                 if i % 2 or i == 0:
-                    order = list(packages)
                     rng.shuffle(order)
                 else:
                     order.reverse()

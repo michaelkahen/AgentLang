@@ -1,21 +1,23 @@
 """Compare preparation with the previous tokenizer and with field-aware scan routing."""
 
 import argparse
+import ast
 import hashlib
 import json
-from pathlib import Path
 import platform
 import random
-from statistics import median
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
+from statistics import median
 from unittest.mock import patch
 
 from agentlang import compiler
 from benchmarks.optimization.baseline import REVISION, load_compiler
-from benchmarks.scripting.record_preparation import changed_programs, run as compare_spellings
+from benchmarks.scripting.record_preparation import changed_programs
+from benchmarks.scripting.record_preparation import run as compare_spellings
 from benchmarks.scripting.simulation_archive import sources, tooling_sources
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,6 +54,7 @@ def lexical_cases():
 def translation(parser, source):
     try:
         output, count = parser(source, "probe.ag")
+        # pi-lens-ignore: no-compile-call
         compile(output, "probe.ag", "exec")
     except SyntaxError as error:
         return "error", type(error).__name__, error.args
@@ -59,7 +62,7 @@ def translation(parser, source):
 
 
 def check(previous):
-    counts = {"ok": 0, "error": 0, "changed_record_boundary": 0}
+    counts = {"ok": 0, "error": 0, "changed_record_boundary": 0, "in_memory_agrees": 0}
     # Compare the frontend independently of intentional changes in stage lowering.
     with patch.object(previous, "_rewrite", compiler._rewrite):
         for source in lexical_cases():
@@ -73,14 +76,23 @@ def check(previous):
             if actual != expected:
                 raise AssertionError((source, expected, actual))
             counts[actual[0]] += 1
+            raw = translation(lambda text, name: compiler._translate(text, name, readable=False), source)
+            if actual[0] != raw[0] or (actual[0] == "ok" and (
+                    ast.dump(ast.parse(actual[1])), actual[2]) != (ast.dump(ast.parse(raw[1])), raw[2])):
+                raise AssertionError((source, actual, raw))
+            counts["in_memory_agrees"] += 1
     return {"python": platform.python_version(), **counts}
 
 
 def time_program(old, filename, source, rounds, rng):
     # Replacing only the translator holds the new helper-binding backend fixed.
     current_translate = compiler._translate
-    def always_scan(text, name):
-        return current_translate(text, name, force_scan=True)
+    def always_scan(text, name, *, readable):
+        return current_translate(text, name, force_scan=True, readable=readable)
+
+    def previous_frontend(text, name, *, readable):
+        # The previous parser has no compact lowering mode.
+        return old._translate(text, name)
 
     samples = {name: {"cpu": [], "wall": []}
                for name in ("previous_release", "always_scan", "previous_frontend", "current")}
@@ -93,6 +105,8 @@ def time_program(old, filename, source, rounds, rng):
                 translator = always_scan
             elif name == "current":
                 translator = current_translate
+            elif name == "previous_frontend":
+                translator = previous_frontend
             else:
                 translator = old._translate
             with patch.object(mod, "_translate", translator):
@@ -154,6 +168,7 @@ def main():
         for executable in args.also_check:
             output = subprocess.check_output([executable, "-m", "benchmarks.optimization.frontend",
                                               "--check-only"], cwd=ROOT)
+            # pi-lens-ignore: unchecked-throwing-call-python
             checks.append(json.loads(output))
         cohorts_result = run(old, args.rounds)
         paired = compare_spellings(args.rounds)
